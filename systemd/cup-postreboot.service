@@ -13,6 +13,10 @@ ConditionPathExists=|/var/lib/calculinux-update/update-state.pending-upgrades
 
 [Service]
 Type=oneshot
+# Duplicate removal can process 100+ packages on slow SD media. A timeout
+# kill mid-reconciliation would leave whiteouts and status journal entries
+# half-applied, so allow the job to finish.
+TimeoutStartSec=600
 ExecStart=/usr/lib/calculinux-update/cup-postreboot
 
 [Install]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Set
@@ -66,12 +68,35 @@ def load_package_names(path: Path) -> Set[str]:
 
 
 def write_status_entries(path: Path, entries: Iterable[StatusEntry]) -> None:
-    """Rewrite a status file from the provided entries."""
+    """Atomically rewrite a status file from the provided entries.
 
+    A partial truncate/rewrite would lose every package journal entry, so
+    materialize the full contents in a sibling temp file and rename it over
+    the status file.
+    """
+
+    content = "".join(entry.raw.rstrip() + "\n\n" for entry in entries)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        for entry in entries:
-            fh.write(entry.raw.rstrip() + "\n\n")
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    fd, temp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(temp_name, mode)
+        Path(temp_name).replace(path)
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
 
 
 def filter_entries(entries: Iterable[StatusEntry], keep_names: Iterable[str]) -> List[StatusEntry]:

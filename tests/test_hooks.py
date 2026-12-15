@@ -156,10 +156,11 @@ def test_duplicates_removed_in_one_batch_then_restored(monkeypatch, state):
     opkg = Opkg()
     restored = {}
     monkeypatch.setattr(hooks, "_run_opkg", opkg)
-    monkeypatch.setattr(hooks, "get_package_files", lambda pkg: [f"/usr/bin/{pkg}"])
 
-    def fake_restore(pkgs, file_lists):
-        restored.update(file_lists)
+    def fake_restore(pkgs, *args, **kwargs):
+        restored["pkgs"] = list(pkgs)
+        restored["args"] = args
+        restored["kwargs"] = kwargs
         return len(pkgs), []
 
     monkeypatch.setattr(hooks, "restore_files_for_packages", fake_restore)
@@ -167,7 +168,7 @@ def test_duplicates_removed_in_one_batch_then_restored(monkeypatch, state):
     result = hooks.reconcile_pending()
 
     assert opkg.calls == [["remove", "--nodeps", "a", "b"]]
-    assert restored == {"a": ["/usr/bin/a"], "b": ["/usr/bin/b"]}
+    assert restored == {"pkgs": ["a", "b"], "args": (), "kwargs": {}}
     assert result.removed == ["a", "b"]
     assert not state.pending_duplicates_file.exists()
 
@@ -175,8 +176,9 @@ def test_duplicates_removed_in_one_batch_then_restored(monkeypatch, state):
 def test_duplicate_removal_falls_back_per_package(monkeypatch, state):
     state.pending_duplicates_file.write_text("good\nbad\n")
     monkeypatch.setattr(hooks, "_run_opkg", Opkg(fail={"bad"}))
-    monkeypatch.setattr(hooks, "get_package_files", lambda pkg: [])
-    monkeypatch.setattr(hooks, "restore_files_for_packages", lambda pkgs, file_lists: (0, []))
+    monkeypatch.setattr(
+        hooks, "restore_files_for_packages", lambda pkgs, *args, **kwargs: (0, [])
+    )
 
     result = hooks.reconcile_pending()
 
@@ -185,13 +187,75 @@ def test_duplicate_removal_falls_back_per_package(monkeypatch, state):
     assert state.pending_duplicates_file.read_text() == "bad\n"
 
 
+def test_failed_batch_restores_removed_before_retrying_rest(monkeypatch, state):
+    state.pending_duplicates_file.write_text("done\nretry\n")
+    state.writable_status.write_text(
+        "Package: done\nStatus: deinstall ok not-installed\n\n"
+    )
+    events = []
+
+    def fake_opkg(args):
+        events.append(("opkg", list(args)))
+        return False
+
+    def fake_restore(pkgs, *args, **kwargs):
+        events.append(("restore", list(pkgs)))
+        return len(pkgs), []
+
+    monkeypatch.setattr(hooks, "_run_opkg", fake_opkg)
+    monkeypatch.setattr(hooks, "restore_files_for_packages", fake_restore)
+    monkeypatch.setattr(hooks, "prune_writable_status", lambda path, pkgs: False)
+
+    result = hooks.reconcile_pending()
+
+    assert events == [
+        ("opkg", ["remove", "--nodeps", "done", "retry"]),
+        ("restore", ["done"]),
+        ("opkg", ["remove", "--nodeps", "retry"]),
+    ]
+    assert result.removed == ["done"]
+    assert result.failed == ["retry"]
+
+
+def test_per_package_fallback_restores_after_each_removal(monkeypatch, state):
+    state.pending_duplicates_file.write_text("a\nb\n")
+    events = []
+    batch_failed = {"count": 0}
+
+    def fake_opkg(args):
+        events.append(("opkg", list(args)))
+        if len(args) > 3:
+            batch_failed["count"] += 1
+            return False
+        return True
+
+    def fake_restore(pkgs, *args, **kwargs):
+        events.append(("restore", list(pkgs)))
+        return len(pkgs), []
+
+    monkeypatch.setattr(hooks, "_run_opkg", fake_opkg)
+    monkeypatch.setattr(hooks, "restore_files_for_packages", fake_restore)
+
+    result = hooks.reconcile_pending()
+
+    assert events == [
+        ("opkg", ["remove", "--nodeps", "a", "b"]),
+        ("opkg", ["remove", "--nodeps", "a"]),
+        ("restore", ["a"]),
+        ("opkg", ["remove", "--nodeps", "b"]),
+        ("restore", ["b"]),
+    ]
+    assert result.removed == ["a", "b"]
+    assert not result.failed
+
+
 def test_partial_restore_keeps_package_queued_and_prunes_rest(monkeypatch, state):
     state.pending_duplicates_file.write_text("a\nb\n")
     pruned = {}
     monkeypatch.setattr(hooks, "_run_opkg", Opkg())
-    monkeypatch.setattr(hooks, "get_package_files", lambda pkg: [])
     monkeypatch.setattr(
-        hooks, "restore_files_for_packages", lambda pkgs, file_lists: (2, ["b"])
+        hooks, "restore_files_for_packages",
+        lambda pkgs, *args, **kwargs: (2, ["b"]),
     )
     monkeypatch.setattr(
         hooks, "prune_writable_status",
@@ -210,9 +274,8 @@ def test_restore_exception_keeps_all_queued(monkeypatch, state):
     state.pending_duplicates_file.write_text("a\nb\n")
     pruned = {}
     monkeypatch.setattr(hooks, "_run_opkg", Opkg())
-    monkeypatch.setattr(hooks, "get_package_files", lambda pkg: [])
 
-    def boom(pkgs, file_lists):
+    def boom(pkgs, *args, **kwargs):
         raise RuntimeError("ioctl died")
 
     monkeypatch.setattr(hooks, "restore_files_for_packages", boom)
@@ -234,9 +297,12 @@ def test_tombstoned_duplicate_restores_without_remove(monkeypatch, state):
     state.writable_status.write_text("Package: a\nStatus: hold ok not-installed\n\n")
     opkg = Opkg(fail={"remove"})
     pruned = {}
+    restored = []
     monkeypatch.setattr(hooks, "_run_opkg", opkg)
-    monkeypatch.setattr(hooks, "get_package_files", lambda pkg: [])
-    monkeypatch.setattr(hooks, "restore_files_for_packages", lambda pkgs, file_lists: (1, []))
+    monkeypatch.setattr(
+        hooks, "restore_files_for_packages",
+        lambda pkgs, *args, **kwargs: (restored.append(list(pkgs)) or 1, []),
+    )
     monkeypatch.setattr(
         hooks, "prune_writable_status",
         lambda path, pkgs: pruned.__setitem__("pkgs", list(pkgs)),
@@ -244,7 +310,8 @@ def test_tombstoned_duplicate_restores_without_remove(monkeypatch, state):
 
     result = hooks.reconcile_pending()
 
-    assert opkg.calls == [["remove", "--nodeps", "a"], ["remove", "--nodeps", "a"]]
+    assert opkg.calls == [["remove", "--nodeps", "a"]]
+    assert restored == [["a"]]
     assert result.removed == ["a"]
     assert not result.failed
     assert pruned["pkgs"] == ["a"]

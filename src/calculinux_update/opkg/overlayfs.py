@@ -46,11 +46,13 @@ __all__ = [
     "UpperInfo",
     "UpperState",
     "find_restorable_files",
+    "get_package_alternatives",
     "get_package_entries",
     "get_package_files",
     "has_files_in_upper",
     "restore_files_for_packages",
     "restore_opkg_metadata",
+    "restore_package_alternatives",
     "restore_package_files",
 ]
 
@@ -384,6 +386,53 @@ def restore_package_files(
     return restored
 
 
+def get_package_alternatives(
+    package_name: str, info_dir: Path = INFO_DIR
+) -> List[str]:
+    """Paths managed by the image package's ``update-alternatives --install``.
+
+    A package's postinst creates its alternatives symlinks and database
+    entries outside the package's ``.list``. When an overlay version is
+    discarded, its prerm removes them again, leaving whiteouts over the
+    image's copies; list both paths so restoration can lift those whiteouts.
+
+    Only the literal command form the image packages generate is parsed.
+    Shell expansions, quoting and line continuations are skipped rather than
+    guessed at.
+    """
+    postinst = Path(info_dir) / f"{package_name}.postinst"
+    try:
+        text = postinst.read_text(errors="replace")
+    except OSError:
+        return []
+
+    paths: List[str] = []
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if any(char in stripped for char in "$`\\\"'"):
+            continue
+        fields = stripped.split()
+        if len(fields) < 5:
+            continue
+        command = fields[0]
+        if command != "update-alternatives" and not (
+            len(command) > len("/update-alternatives")
+            and command.endswith("/update-alternatives")
+        ):
+            continue
+        if fields[1] != "--install":
+            continue
+        link, alt_name = fields[2], fields[3]
+        if not link.startswith("/") or alt_name.startswith("/"):
+            continue
+        for path in (link, f"/usr/lib/opkg/alternatives/{alt_name}"):
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
 def restore_opkg_metadata(
     package_name: str,
     info_dir: Path = INFO_DIR,
@@ -412,29 +461,93 @@ def restore_opkg_metadata(
     return restored
 
 
+def restore_package_alternatives(
+    package_name: str,
+    info_dir: Path = INFO_DIR,
+    dry_run: bool = False,
+    overlay: Optional[OverlayInfo] = None,
+) -> int:
+    """Lift whiteouts over the image's alternatives links and database entries.
+
+    Call after the package's metadata (notably ``.postinst``) has been
+    restored, so the image's postinst is visible.
+    """
+    paths = get_package_alternatives(package_name, info_dir)
+    if not paths:
+        return 0
+    own = overlay is None
+    overlay = overlay or OverlayInfo()
+    try:
+        restorable = find_restorable_files(paths, overlay)
+        if dry_run:
+            return len(restorable)
+        restored = sum(1 for path in restorable if overlay.restore_lower(str(path)))
+    finally:
+        if own:
+            overlay.close()
+    if restored:
+        LOGGER.info(
+            "restored %d alternatives entry(ies) for package %s",
+            restored, package_name,
+        )
+    return restored
+
+
 def restore_files_for_packages(
     package_names: Iterable[str],
     dry_run: bool = False,
     file_lists: Optional[Dict[str, List[str]]] = None,
+    info_dir: Path = INFO_DIR,
 ) -> Tuple[int, List[str]]:
-    """Restore metadata and files for several removed packages.
+    """Restore metadata, files and alternatives for several removed packages.
 
-    Returns the number of restored files and the names of the packages whose
+    Returns the number of restored entries and the names of the packages whose
     restoration raised an error. Those packages still hide the image's files,
     so their status entries must be kept and the restoration retried.
 
-    Metadata goes first so the image's file list is readable when no list was
-    captured before the removal.
+    Metadata goes first so the image's file list and postinst are readable.
+    Package files are restored from the image's list, not from the overlay
+    list captured before removal: the two versions can ship different file
+    names (for example libcap 2.75 vs 2.77), and whiteouts from an earlier
+    overlay upgrade can hide the image's older names even after the overlay
+    copy is gone. ``file_lists`` is only a fallback when the image's list is
+    unavailable.
     """
     total = 0
     failed: List[str] = []
     with OverlayInfo() as overlay:
         for package_name in package_names:
             try:
-                total += restore_opkg_metadata(package_name, dry_run=dry_run, overlay=overlay)
-                file_list = file_lists.get(package_name) if file_lists else None
+                total += restore_opkg_metadata(
+                    package_name, info_dir=info_dir, dry_run=dry_run, overlay=overlay
+                )
+                metadata_path = Path(info_dir) / f"{package_name}.list"
+                has_fallback = file_lists is not None and package_name in file_lists
+                if not dry_run:
+                    metadata_state = overlay.upper_state(str(metadata_path))
+                    if metadata_state.state in (UpperState.WHITEOUT, UpperState.UPPER):
+                        raise RuntimeError(
+                            "opkg metadata still does not expose the image copy for "
+                            f"{package_name}: {metadata_path}"
+                        )
+                    if not metadata_path.exists() and not has_fallback:
+                        raise RuntimeError(
+                            f"image package list unavailable for {package_name}: "
+                            f"{metadata_path}"
+                        )
+                image_files = get_package_files(package_name, info_dir)
+                file_list = image_files
+                if not file_list and file_lists:
+                    file_list = file_lists.get(package_name)
                 total += restore_package_files(
-                    package_name, dry_run=dry_run, file_list=file_list, overlay=overlay
+                    package_name,
+                    dry_run=dry_run,
+                    file_list=file_list,
+                    overlay=overlay,
+                    info_dir=info_dir,
+                )
+                total += restore_package_alternatives(
+                    package_name, info_dir=info_dir, dry_run=dry_run, overlay=overlay
                 )
             except OverlayIoctlUnsupported:
                 raise
