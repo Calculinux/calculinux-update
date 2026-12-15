@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from .opkg.conffiles import create_dpkg_new_files, detect_modified_conffiles
 from .opkg.overlayfs import (
     OverlayIoctlUnsupported,
+    get_package_alternatives,
     restore_files_for_packages,
 )
 from .opkg.reconcile import (
@@ -703,6 +704,7 @@ def _journaled_removals() -> Set[str]:
 
 def _restore_removed_duplicates(
     packages: List[str],
+    alternative_paths: Optional[Dict[str, List[str]]] = None,
 ) -> Tuple[List[str], List[str]]:
     """Restore the image's files for packages opkg has already removed."""
     if not packages:
@@ -711,7 +713,9 @@ def _restore_removed_duplicates(
     failed: List[str] = []
     restore_errors: List[str] = []
     try:
-        restored_count, restore_errors = restore_files_for_packages(removed)
+        restored_count, restore_errors = restore_files_for_packages(
+            removed, alternative_paths=alternative_paths
+        )
         LOG.info(
             "removed %d overlay duplicate(s); restored %d image file(s)",
             len(removed), restored_count,
@@ -743,8 +747,14 @@ def _restore_removed_duplicates(
 
 def _remove_duplicate_pkgs(packages: List[str]) -> Tuple[List[str], List[str]]:
     """``opkg remove`` the overlay copies, then restore the image's files."""
+    # Capture alternatives declared by the overlay copies before their
+    # metadata is discarded: the image version may ship no postinst even
+    # though the removed overlay package created alternatives entries.
+    alternative_paths = {
+        pkg: get_package_alternatives(pkg) for pkg in packages
+    }
     if _run_opkg(["remove", "--nodeps", *packages]):
-        return _restore_removed_duplicates(packages)
+        return _restore_removed_duplicates(packages, alternative_paths)
 
     # The batch was interrupted partway (for example a maintainer script
     # failed after a shared library it needed had been whiteouted). Restore
@@ -759,7 +769,7 @@ def _remove_duplicate_pkgs(packages: List[str]) -> Tuple[List[str], List[str]]:
             "%d duplicate(s) were already removed by opkg; restoring them first",
             len(already_removed),
         )
-        done, stuck = _restore_removed_duplicates(already_removed)
+        done, stuck = _restore_removed_duplicates(already_removed, alternative_paths)
         removed.extend(done)
         failed.extend(stuck)
     for pkg in packages:
@@ -768,7 +778,7 @@ def _remove_duplicate_pkgs(packages: List[str]) -> Tuple[List[str], List[str]]:
         if _run_opkg(["remove", "--nodeps", pkg]):
             # Restore immediately so one removal cannot break the next
             # opkg invocation by leaving a shared library whiteouted.
-            done, stuck = _restore_removed_duplicates([pkg])
+            done, stuck = _restore_removed_duplicates([pkg], alternative_paths)
             removed.extend(done)
             failed.extend(stuck)
         else:

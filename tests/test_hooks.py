@@ -156,6 +156,9 @@ def test_duplicates_removed_in_one_batch_then_restored(monkeypatch, state):
     opkg = Opkg()
     restored = {}
     monkeypatch.setattr(hooks, "_run_opkg", opkg)
+    monkeypatch.setattr(
+        hooks, "get_package_alternatives", lambda pkg: [f"/usr/bin/{pkg}"]
+    )
 
     def fake_restore(pkgs, *args, **kwargs):
         restored["pkgs"] = list(pkgs)
@@ -168,7 +171,16 @@ def test_duplicates_removed_in_one_batch_then_restored(monkeypatch, state):
     result = hooks.reconcile_pending()
 
     assert opkg.calls == [["remove", "--nodeps", "a", "b"]]
-    assert restored == {"pkgs": ["a", "b"], "args": (), "kwargs": {}}
+    assert restored == {
+        "pkgs": ["a", "b"],
+        "args": (),
+        "kwargs": {
+            "alternative_paths": {
+                "a": ["/usr/bin/a"],
+                "b": ["/usr/bin/b"],
+            }
+        },
+    }
     assert result.removed == ["a", "b"]
     assert not state.pending_duplicates_file.exists()
 
