@@ -1,4 +1,6 @@
 
+from pathlib import Path
+
 from calculinux_update.opkg import status
 
 STATUS_SAMPLE = """Package: foo\nVersion: 1.0\n\nPackage: bar\nVersion: 2.0\n\n"""
@@ -19,6 +21,23 @@ def test_write_status_entries(tmp_path):
     ]
     status.write_status_entries(path, entries)
     assert "foo" in path.read_text()
+
+
+def test_write_status_entries_is_atomic_on_replace_failure(tmp_path, monkeypatch):
+    path = tmp_path / "status"
+    path.write_text("old contents\n")
+    entries = [status.StatusEntry(name="foo", raw="Package: foo\n")]
+    monkeypatch.setattr(
+        Path, "replace", lambda self, target: (_ for _ in ()).throw(OSError("disk full"))
+    )
+    try:
+        status.write_status_entries(path, entries)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("expected replace failure")
+    assert path.read_text() == "old contents\n"
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_filter_entries(tmp_path):

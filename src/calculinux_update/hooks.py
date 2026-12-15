@@ -19,7 +19,6 @@ from typing import Dict, List, Optional, Set, Tuple
 from .opkg.conffiles import create_dpkg_new_files, detect_modified_conffiles
 from .opkg.overlayfs import (
     OverlayIoctlUnsupported,
-    get_package_files,
     restore_files_for_packages,
 )
 from .opkg.reconcile import (
@@ -702,58 +701,78 @@ def _journaled_removals() -> Set[str]:
     }
 
 
+def _restore_removed_duplicates(
+    packages: List[str],
+) -> Tuple[List[str], List[str]]:
+    """Restore the image's files for packages opkg has already removed."""
+    if not packages:
+        return [], []
+    removed = list(packages)
+    failed: List[str] = []
+    restore_errors: List[str] = []
+    try:
+        restored_count, restore_errors = restore_files_for_packages(removed)
+        LOG.info(
+            "removed %d overlay duplicate(s); restored %d image file(s)",
+            len(removed), restored_count,
+        )
+    except OverlayIoctlUnsupported:
+        raise
+    except Exception as e:
+        LOG.warning("error during file restoration: %s", e)
+        restore_errors = list(removed)
+    errored = set(restore_errors)
+    if errored:
+        # Those packages' image files are still hidden: keep them queued
+        # with their status entries so the next pass retries them.
+        stuck = [pkg for pkg in removed if pkg in errored]
+        LOG.warning(
+            "%d package(s) await another restoration pass: %s",
+            len(stuck), ", ".join(stuck),
+        )
+        failed.extend(stuck)
+        removed = [pkg for pkg in removed if pkg not in errored]
+    # The removals above were journaled into the writable status file by
+    # opkg, but the base image copies stand in again: drop those entries
+    # so the packages report as image-installed.
+    if removed and prune_writable_status(WRITABLE_STATUS, removed):
+        LOG.info("dropped %d journal entr(y/ies) of removed duplicate(s)",
+                 len(removed))
+    return removed, failed
+
+
 def _remove_duplicate_pkgs(packages: List[str]) -> Tuple[List[str], List[str]]:
     """``opkg remove`` the overlay copies, then restore the image's files."""
-    # File lists must be read before opkg deletes them
-    file_lists = {pkg: get_package_files(pkg) for pkg in packages}
+    if _run_opkg(["remove", "--nodeps", *packages]):
+        return _restore_removed_duplicates(packages)
+
+    # The batch was interrupted partway (for example a maintainer script
+    # failed after a shared library it needed had been whiteouted). Restore
+    # the packages opkg did remove before retrying the rest individually:
+    # otherwise every subsequent ``opkg`` invocation fails to load.
+    tombstoned = _journaled_removals()
     removed: List[str] = []
     failed: List[str] = []
-    if _run_opkg(["remove", "--nodeps", *packages]):
-        removed = list(packages)
-    else:
-        tombstoned = _journaled_removals()
-        for pkg in packages:
-            if _run_opkg(["remove", "--nodeps", pkg]):
-                removed.append(pkg)
-            elif pkg in tombstoned:
-                # An earlier pass removed the package from opkg but failed to
-                # restore the image's files; opkg has nothing left to remove.
-                LOG.info("%s is already journaled as removed; restoring only", pkg)
-                removed.append(pkg)
-            else:
-                failed.append(pkg)
-    if removed:
-        restore_errors: List[str] = []
-        try:
-            restored_count, restore_errors = restore_files_for_packages(
-                removed, file_lists={pkg: file_lists[pkg] for pkg in removed}
-            )
-            LOG.info(
-                "removed %d overlay duplicate(s); restored %d image file(s)",
-                len(removed), restored_count,
-            )
-        except OverlayIoctlUnsupported:
-            raise
-        except Exception as e:
-            LOG.warning("error during file restoration: %s", e)
-            restore_errors = list(removed)
-        errored = set(restore_errors)
-        if errored:
-            # Those packages' image files are still hidden: keep them queued
-            # with their status entries so the next pass retries them.
-            stuck = [pkg for pkg in removed if pkg in errored]
-            LOG.warning(
-                "%d package(s) await another restoration pass: %s",
-                len(stuck), ", ".join(stuck),
-            )
+    already_removed = [pkg for pkg in packages if pkg in tombstoned]
+    if already_removed:
+        LOG.info(
+            "%d duplicate(s) were already removed by opkg; restoring them first",
+            len(already_removed),
+        )
+        done, stuck = _restore_removed_duplicates(already_removed)
+        removed.extend(done)
+        failed.extend(stuck)
+    for pkg in packages:
+        if pkg in tombstoned:
+            continue
+        if _run_opkg(["remove", "--nodeps", pkg]):
+            # Restore immediately so one removal cannot break the next
+            # opkg invocation by leaving a shared library whiteouted.
+            done, stuck = _restore_removed_duplicates([pkg])
+            removed.extend(done)
             failed.extend(stuck)
-            removed = [pkg for pkg in removed if pkg not in errored]
-        # The removals above were journaled into the writable status file by
-        # opkg, but the base image copies stand in again: drop those entries
-        # so the packages report as image-installed.
-        if removed and prune_writable_status(WRITABLE_STATUS, removed):
-            LOG.info("dropped %d journal entr(y/ies) of removed duplicate(s)",
-                     len(removed))
+        else:
+            failed.append(pkg)
     return removed, failed
 
 
