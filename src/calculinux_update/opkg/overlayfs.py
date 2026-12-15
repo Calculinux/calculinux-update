@@ -412,7 +412,7 @@ def restore_package_files(
 
 
 def get_package_alternatives(
-    package_name: str, info_dir: Path = INFO_DIR
+    package_name: str, info_dir: Path = INFO_DIR, strict: bool = False
 ) -> List[str]:
     """Paths managed by the image package's ``update-alternatives --install``.
 
@@ -428,7 +428,11 @@ def get_package_alternatives(
     postinst = Path(info_dir) / f"{package_name}.postinst"
     try:
         text = postinst.read_text(errors="replace")
+    except FileNotFoundError:
+        return []
     except OSError:
+        if strict:
+            raise
         return []
 
     paths: List[str] = []
@@ -504,7 +508,7 @@ def restore_package_alternatives(
     for path in extra_paths or ():
         if path not in paths:
             paths.append(path)
-    for path in get_package_alternatives(package_name, info_dir):
+    for path in get_package_alternatives(package_name, info_dir, strict=True):
         if path not in paths:
             paths.append(path)
     if not paths:

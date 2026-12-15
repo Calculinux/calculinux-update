@@ -16,6 +16,7 @@ def state(tmp_path, monkeypatch):
         "STATE_DIR": d,
         "PENDING_DUPLICATES_FILE": d / "pending-duplicates",
         "PENDING_REINSTALL_FILE": d / "pending-reinstalls",
+        "PENDING_ALTERNATIVES_FILE": d / "pending-alternatives",
         "LEGACY_PENDING_UPGRADE_FILE": d / "pending-upgrades",
         "LEFTOVERS_FILE": d / "leftovers",
         "UPDATED_SLOT_NAME": d / "updated-slot",
@@ -157,7 +158,9 @@ def test_duplicates_removed_in_one_batch_then_restored(monkeypatch, state):
     restored = {}
     monkeypatch.setattr(hooks, "_run_opkg", opkg)
     monkeypatch.setattr(
-        hooks, "get_package_alternatives", lambda pkg: [f"/usr/bin/{pkg}"]
+        hooks,
+        "get_package_alternatives",
+        lambda pkg, strict=False: [f"/usr/bin/{pkg}"],
     )
 
     def fake_restore(pkgs, *args, **kwargs):
@@ -259,6 +262,65 @@ def test_per_package_fallback_restores_after_each_removal(monkeypatch, state):
     ]
     assert result.removed == ["a", "b"]
     assert not result.failed
+
+
+def test_capture_read_error_keeps_package_without_removing(monkeypatch, state):
+    state.pending_duplicates_file.write_text("good\nbad\n")
+    restored = []
+
+    def fake_alternatives(pkg, strict=False):
+        if pkg == "bad":
+            raise OSError("I/O error")
+        return []
+
+    monkeypatch.setattr(hooks, "get_package_alternatives", fake_alternatives)
+    opkg = Opkg()
+    monkeypatch.setattr(hooks, "_run_opkg", opkg)
+    monkeypatch.setattr(
+        hooks,
+        "restore_files_for_packages",
+        lambda pkgs, *args, **kwargs: (restored.append(list(pkgs)) or len(pkgs), []),
+    )
+
+    result = hooks.reconcile_pending()
+
+    assert opkg.calls == [["remove", "--nodeps", "good"]]
+    assert restored == [["good"]]
+    assert result.removed == ["good"]
+    assert result.failed == ["bad"]
+    assert state.pending_duplicates_file.read_text() == "bad\n"
+
+
+def test_captured_alternatives_persist_across_restore_retry(monkeypatch, state):
+    state.pending_duplicates_file.write_text("a\n")
+    capture_responses = [["/usr/bin/a"], []]
+    restore_responses = [(0, ["a"]), (1, [])]
+    restore_calls = []
+
+    def fake_alternatives(pkg, strict=False):
+        return capture_responses.pop(0) if capture_responses else []
+
+    def fake_restore(pkgs, *args, **kwargs):
+        restore_calls.append(dict(kwargs.get("alternative_paths") or {}))
+        return restore_responses.pop(0)
+
+    monkeypatch.setattr(hooks, "get_package_alternatives", fake_alternatives)
+    monkeypatch.setattr(hooks, "_run_opkg", Opkg())
+    monkeypatch.setattr(hooks, "restore_files_for_packages", fake_restore)
+    monkeypatch.setattr(hooks, "prune_writable_status", lambda path, pkgs: False)
+
+    first = hooks.reconcile_pending()
+    assert first.failed == ["a"]
+    assert state.pending_alternatives_file.exists()
+    assert '"a"' in state.pending_alternatives_file.read_text()
+    assert state.pending_duplicates_file.read_text() == "a\n"
+
+    second = hooks.reconcile_pending()
+    assert second.failed == []
+    assert second.removed == ["a"]
+    assert restore_calls == [{"a": ["/usr/bin/a"]}, {"a": ["/usr/bin/a"]}]
+    assert not state.pending_alternatives_file.exists()
+    assert not state.pending_duplicates_file.exists()
 
 
 def test_partial_restore_keeps_package_queued_and_prunes_rest(monkeypatch, state):

@@ -63,6 +63,7 @@ LOCK_FILE = STATE_DIR / ".lock"
 # Update state files (new locations in /var/lib/calculinux-update/)
 PENDING_DUPLICATES_FILE = STATE_DIR / "update-state.pending-duplicates"
 PENDING_REINSTALL_FILE = STATE_DIR / "update-state.pending-reinstalls"
+PENDING_ALTERNATIVES_FILE = STATE_DIR / "update-state.pending-alternatives"
 # Written by calculinux-update < 0.8 (every overlay package, any update)
 LEGACY_PENDING_UPGRADE_FILE = STATE_DIR / "update-state.pending-upgrades"
 LEFTOVERS_FILE = STATE_DIR / "update-state.leftovers"
@@ -241,6 +242,7 @@ def _cleanup_update_state() -> None:
         UPDATE_BOOT_ID,
         PENDING_DUPLICATES_FILE,
         PENDING_REINSTALL_FILE,
+        PENDING_ALTERNATIVES_FILE,
         LEGACY_PENDING_UPGRADE_FILE,
         STATUS_PRUNED_MARKER,  # Clear pruned marker on new update
     ]
@@ -702,6 +704,34 @@ def _journaled_removals() -> Set[str]:
     }
 
 
+def _read_pending_alternatives() -> Dict[str, List[str]]:
+    try:
+        raw = json.loads(PENDING_ALTERNATIVES_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        LOG.warning("failed to read pending alternatives state: %s", exc)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    paths: Dict[str, List[str]] = {}
+    for pkg, entries in raw.items():
+        if isinstance(pkg, str) and isinstance(entries, list):
+            paths[pkg] = [entry for entry in entries if isinstance(entry, str)]
+    return paths
+
+
+def _write_pending_alternatives(paths: Dict[str, List[str]]) -> None:
+    if not paths:
+        PENDING_ALTERNATIVES_FILE.unlink(missing_ok=True)
+        return
+    payload = {
+        pkg: sorted(set(entries))
+        for pkg, entries in sorted(paths.items())
+    }
+    _atomic_write(PENDING_ALTERNATIVES_FILE, json.dumps(payload, indent=2) + "\n")
+
+
 def _restore_removed_duplicates(
     packages: List[str],
     alternative_paths: Optional[Dict[str, List[str]]] = None,
@@ -712,9 +742,14 @@ def _restore_removed_duplicates(
     removed = list(packages)
     failed: List[str] = []
     restore_errors: List[str] = []
+    paths_for_restore = {
+        pkg: alternative_paths[pkg]
+        for pkg in removed
+        if alternative_paths and pkg in alternative_paths
+    }
     try:
         restored_count, restore_errors = restore_files_for_packages(
-            removed, alternative_paths=alternative_paths
+            removed, alternative_paths=paths_for_restore or None
         )
         LOG.info(
             "removed %d overlay duplicate(s); restored %d image file(s)",
@@ -742,6 +777,11 @@ def _restore_removed_duplicates(
     if removed and prune_writable_status(WRITABLE_STATUS, removed):
         LOG.info("dropped %d journal entr(y/ies) of removed duplicate(s)",
                  len(removed))
+    if removed and alternative_paths:
+        if any(pkg in alternative_paths for pkg in removed):
+            for pkg in removed:
+                alternative_paths.pop(pkg, None)
+            _write_pending_alternatives(alternative_paths)
     return removed, failed
 
 
@@ -750,19 +790,48 @@ def _remove_duplicate_pkgs(packages: List[str]) -> Tuple[List[str], List[str]]:
     # Capture alternatives declared by the overlay copies before their
     # metadata is discarded: the image version may ship no postinst even
     # though the removed overlay package created alternatives entries.
-    alternative_paths = {
-        pkg: get_package_alternatives(pkg) for pkg in packages
-    }
+    # Persist them until restoration succeeds so retries keep the paths.
+    alternative_paths = _read_pending_alternatives()
+    removable: List[str] = []
+    capture_failed: List[str] = []
+    for pkg in packages:
+        try:
+            captured = get_package_alternatives(pkg, strict=True)
+        except OSError as exc:
+            LOG.warning("cannot read package metadata for %s: %s", pkg, exc)
+            capture_failed.append(pkg)
+            continue
+        if captured:
+            existing = alternative_paths.setdefault(pkg, [])
+            for path in captured:
+                if path not in existing:
+                    existing.append(path)
+        removable.append(pkg)
+    if capture_failed:
+        packages = removable
+    removed: List[str] = []
+    failed: List[str] = list(capture_failed)
+    try:
+        _write_pending_alternatives(alternative_paths)
+    except OSError as exc:
+        LOG.warning(
+            "failed to persist pending alternatives state; deferring removal: %s",
+            exc,
+        )
+        return [], failed + packages
+    if not packages:
+        return removed, failed
     if _run_opkg(["remove", "--nodeps", *packages]):
-        return _restore_removed_duplicates(packages, alternative_paths)
+        done, stuck = _restore_removed_duplicates(packages, alternative_paths)
+        removed.extend(done)
+        failed.extend(stuck)
+        return removed, failed
 
     # The batch was interrupted partway (for example a maintainer script
     # failed after a shared library it needed had been whiteouted). Restore
     # the packages opkg did remove before retrying the rest individually:
     # otherwise every subsequent ``opkg`` invocation fails to load.
     tombstoned = _journaled_removals()
-    removed: List[str] = []
-    failed: List[str] = []
     already_removed = [pkg for pkg in packages if pkg in tombstoned]
     if already_removed:
         LOG.info(
