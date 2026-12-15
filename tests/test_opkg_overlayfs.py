@@ -223,6 +223,12 @@ class TestPackageLists:
         assert get_package_entries("absent", tmp_path) == []
         assert get_package_files("absent", tmp_path) == []
 
+    def test_strict_read_error_propagates(self, tmp_path):
+        (tmp_path / "broken.list").mkdir()
+        assert get_package_files("broken", tmp_path) == []
+        with pytest.raises(OSError):
+            get_package_files("broken", tmp_path, strict=True)
+
 
 class TestHasFilesInUpper:
     @pytest.fixture
@@ -295,6 +301,30 @@ class TestRestore:
         ) == 1
         assert overlay.restored == []
 
+    def test_restore_package_files_raises_when_whiteout_remains(self, tmp_path):
+        status = tmp_path / "status"
+        status.write_text("")
+        overlay = FakeOverlay({"/a": UpperInfo(UpperState.WHITEOUT)})
+        overlay.restore_lower = lambda path: False
+        with pytest.raises(RuntimeError, match="remain whiteouted"):
+            restore_package_files(
+                "pkg", file_list=["/a"], overlay=overlay, writable_status=status
+            )
+
+    def test_restore_package_files_allows_removed_whiteout_without_lower(self, tmp_path):
+        status = tmp_path / "status"
+        status.write_text("")
+        overlay = FakeOverlay({"/a": UpperInfo(UpperState.WHITEOUT)})
+
+        def remove_only(path):
+            overlay.states.pop(path, None)
+            return False
+
+        overlay.restore_lower = remove_only
+        assert restore_package_files(
+            "pkg", file_list=["/a"], overlay=overlay, writable_status=status
+        ) == 0
+
     def test_restore_skips_package_still_in_overlay(self, tmp_path):
         status = tmp_path / "status"
         status.write_text("Package: pkg\nStatus: install ok installed\n\n")
@@ -327,6 +357,13 @@ class TestRestore:
         assert restore_package_files(
             "pkg", file_list=[], overlay=FakeOverlay(), writable_status=tmp_path / "none"
         ) == 0
+
+    def test_get_package_alternatives_strict_reads(self, tmp_path):
+        assert get_package_alternatives("absent", tmp_path, strict=True) == []
+        (tmp_path / "broken.postinst").mkdir()
+        assert get_package_alternatives("broken", tmp_path) == []
+        with pytest.raises(OSError):
+            get_package_alternatives("broken", tmp_path, strict=True)
 
     def test_get_package_alternatives_parses_literal_install_lines(self, tmp_path):
         (tmp_path / "pkg.postinst").write_text(
@@ -362,6 +399,18 @@ class TestRestore:
         })
         assert restore_package_alternatives("pkg", tmp_path, dry_run=True, overlay=overlay2) == 1
         assert overlay2.restored == []
+
+    def test_restore_package_alternatives_raises_when_whiteout_remains(self, tmp_path):
+        (tmp_path / "pkg.postinst").write_text(
+            "update-alternatives --install /usr/bin/diff diff /usr/bin/diff.diffutils 100\n"
+        )
+        overlay = FakeOverlay({
+            "/usr/bin/diff": UpperInfo(UpperState.WHITEOUT),
+            "/usr/lib/opkg/alternatives/diff": UpperInfo(UpperState.WHITEOUT),
+        })
+        overlay.restore_lower = lambda path: False
+        with pytest.raises(RuntimeError, match="alternatives entries remain whiteouted"):
+            restore_package_alternatives("pkg", tmp_path, overlay=overlay)
 
     def test_restore_opkg_metadata(self, tmp_path):
         control = str(tmp_path / "pkg.control")
@@ -402,6 +451,35 @@ class TestRestore:
             "/usr/lib/opkg/alternatives/cap",
         ]
 
+    def test_restore_files_uses_captured_alternatives_without_image_postinst(
+        self, tmp_path, mocker
+    ):
+        info = tmp_path / "info"
+        info.mkdir()
+        (info / "libcap.list").write_text("")
+        fake = FakeOverlay({
+            "/usr/bin/cap": UpperInfo(UpperState.WHITEOUT),
+            "/usr/lib/opkg/alternatives/cap": UpperInfo(UpperState.WHITEOUT),
+        })
+        mocker.patch.object(overlayfs, "OverlayInfo", return_value=fake)
+        mocker.patch.object(overlayfs, "is_package_in_writable_status", return_value=False)
+        total, failed = restore_files_for_packages(
+            ["libcap"],
+            info_dir=info,
+            alternative_paths={
+                "libcap": [
+                    "/usr/bin/cap",
+                    "/usr/lib/opkg/alternatives/cap",
+                ]
+            },
+        )
+        assert failed == []
+        assert total == 2
+        assert sorted(fake.restored) == [
+            "/usr/bin/cap",
+            "/usr/lib/opkg/alternatives/cap",
+        ]
+
     def test_restore_files_fails_if_image_list_stays_hidden(self, tmp_path, mocker):
         info = tmp_path / "info"
         info.mkdir()
@@ -418,6 +496,63 @@ class TestRestore:
         assert failed == ["libcap"]
         assert total == 0
         assert fake.restored == []
+
+    def test_restore_files_fails_if_image_postinst_stays_hidden(self, tmp_path, mocker):
+        info = tmp_path / "info"
+        info.mkdir()
+        (info / "libcap.list").write_text("")
+        postinst = info / "libcap.postinst"
+        postinst.write_text("update-alternatives --install /usr/bin/cap cap /usr/bin/cap.pkg 100\n")
+        fake = FakeOverlay({
+            str(postinst): UpperInfo(UpperState.WHITEOUT),
+        })
+        fake.restore_lower = lambda path: False
+        mocker.patch.object(overlayfs, "OverlayInfo", return_value=fake)
+        mocker.patch.object(overlayfs, "is_package_in_writable_status", return_value=False)
+        total, failed = restore_files_for_packages(["libcap"], info_dir=info)
+        assert failed == ["libcap"]
+        assert total == 0
+
+    def test_restore_files_fails_on_unreadable_image_postinst(self, tmp_path, mocker):
+        info = tmp_path / "info"
+        info.mkdir()
+        (info / "libcap.list").write_text("")
+        (info / "libcap.postinst").mkdir()
+        fake = FakeOverlay()
+        mocker.patch.object(overlayfs, "OverlayInfo", return_value=fake)
+        mocker.patch.object(overlayfs, "is_package_in_writable_status", return_value=False)
+        total, failed = restore_files_for_packages(["libcap"], info_dir=info)
+        assert failed == ["libcap"]
+        assert total == 0
+
+    def test_restore_files_fails_on_unreadable_image_list(self, tmp_path, mocker):
+        info = tmp_path / "info"
+        info.mkdir()
+        (info / "libcap.list").mkdir()
+        fake = FakeOverlay()
+        mocker.patch.object(overlayfs, "OverlayInfo", return_value=fake)
+        mocker.patch.object(overlayfs, "is_package_in_writable_status", return_value=False)
+        total, failed = restore_files_for_packages(["libcap"], info_dir=info)
+        assert failed == ["libcap"]
+        assert total == 0
+
+    def test_restore_files_keeps_package_when_alternatives_remain_hidden(self, tmp_path, mocker):
+        info = tmp_path / "info"
+        info.mkdir()
+        (info / "libcap.list").write_text("")
+        (info / "libcap.postinst").write_text(
+            "update-alternatives --install /usr/bin/cap cap /usr/bin/cap.pkg 100\n"
+        )
+        fake = FakeOverlay({
+            "/usr/bin/cap": UpperInfo(UpperState.WHITEOUT),
+            "/usr/lib/opkg/alternatives/cap": UpperInfo(UpperState.WHITEOUT),
+        })
+        fake.restore_lower = lambda path: False
+        mocker.patch.object(overlayfs, "OverlayInfo", return_value=fake)
+        mocker.patch.object(overlayfs, "is_package_in_writable_status", return_value=False)
+        total, failed = restore_files_for_packages(["libcap"], info_dir=info)
+        assert failed == ["libcap"]
+        assert total == 0
 
     def test_restore_files_for_packages(self, tmp_path, mocker):
         fake = FakeOverlay({"/a": UpperInfo(UpperState.WHITEOUT)})

@@ -222,20 +222,26 @@ class OverlayInfo:
 
 
 def get_package_entries(
-    package_name: str, info_dir: Path = INFO_DIR
+    package_name: str, info_dir: Path = INFO_DIR, strict: bool = False
 ) -> List[Tuple[str, Optional[int]]]:
     """(path, mode) for every entry in the package's ``.list`` file.
 
     opkg records installed files in ``<info_dir>/<package>.list`` as
     ``path<TAB>mode<TAB>link`` (older files have only the path; mode is then
     None). ``opkg files`` reads the same file, so there is nothing to fall back
-    to when it is missing.
+    to when it is missing. With ``strict``, read errors other than a missing
+    file propagate instead of looking like an empty package.
     """
     list_file = Path(info_dir) / f"{package_name}.list"
     try:
         text = list_file.read_text(errors="replace")
-    except OSError:
+    except FileNotFoundError:
         LOGGER.debug("no file list for package %s", package_name)
+        return []
+    except OSError:
+        if strict:
+            raise
+        LOGGER.debug("could not read file list for package %s", package_name)
         return []
 
     entries = []
@@ -256,9 +262,13 @@ def get_package_entries(
     return entries
 
 
-def get_package_files(package_name: str, info_dir: Path = INFO_DIR) -> List[str]:
+def get_package_files(
+    package_name: str, info_dir: Path = INFO_DIR, strict: bool = False
+) -> List[str]:
     """Absolute paths of the files (and directories) a package installed."""
-    return [path for path, _mode in get_package_entries(package_name, info_dir)]
+    return [
+        path for path, _mode in get_package_entries(package_name, info_dir, strict)
+    ]
 
 
 def has_files_in_upper(
@@ -376,7 +386,22 @@ def restore_package_files(
             for path in restorable:
                 LOGGER.info("would restore lower for: %s", path)
             return len(restorable)
-        restored = sum(1 for path in restorable if overlay.restore_lower(str(path)))
+        restored = 0
+        failed_paths = []
+        for path in restorable:
+            if overlay.restore_lower(str(path)):
+                restored += 1
+            else:
+                failed_paths.append(path)
+        if failed_paths:
+            remaining = find_restorable_files(
+                [str(path) for path in failed_paths], overlay
+            )
+            if remaining:
+                raise RuntimeError(
+                    f"lower entries remain whiteouted for {package_name}: "
+                    + ", ".join(str(path) for path in remaining)
+                )
     finally:
         if own:
             overlay.close()
@@ -387,7 +412,7 @@ def restore_package_files(
 
 
 def get_package_alternatives(
-    package_name: str, info_dir: Path = INFO_DIR
+    package_name: str, info_dir: Path = INFO_DIR, strict: bool = False
 ) -> List[str]:
     """Paths managed by the image package's ``update-alternatives --install``.
 
@@ -403,7 +428,11 @@ def get_package_alternatives(
     postinst = Path(info_dir) / f"{package_name}.postinst"
     try:
         text = postinst.read_text(errors="replace")
+    except FileNotFoundError:
+        return []
     except OSError:
+        if strict:
+            raise
         return []
 
     paths: List[str] = []
@@ -466,13 +495,22 @@ def restore_package_alternatives(
     info_dir: Path = INFO_DIR,
     dry_run: bool = False,
     overlay: Optional[OverlayInfo] = None,
+    extra_paths: Optional[Iterable[str]] = None,
 ) -> int:
     """Lift whiteouts over the image's alternatives links and database entries.
 
     Call after the package's metadata (notably ``.postinst``) has been
-    restored, so the image's postinst is visible.
+    restored, so the image's postinst is visible. ``extra_paths`` carries
+    alternatives paths captured from the discarded overlay copy's postinst,
+    covering a revert where the new image version ships no postinst.
     """
-    paths = get_package_alternatives(package_name, info_dir)
+    paths: List[str] = []
+    for path in extra_paths or ():
+        if path not in paths:
+            paths.append(path)
+    for path in get_package_alternatives(package_name, info_dir, strict=True):
+        if path not in paths:
+            paths.append(path)
     if not paths:
         return 0
     own = overlay is None
@@ -481,7 +519,22 @@ def restore_package_alternatives(
         restorable = find_restorable_files(paths, overlay)
         if dry_run:
             return len(restorable)
-        restored = sum(1 for path in restorable if overlay.restore_lower(str(path)))
+        restored = 0
+        failed_paths = []
+        for path in restorable:
+            if overlay.restore_lower(str(path)):
+                restored += 1
+            else:
+                failed_paths.append(path)
+        if failed_paths:
+            remaining = find_restorable_files(
+                [str(path) for path in failed_paths], overlay
+            )
+            if remaining:
+                raise RuntimeError(
+                    f"alternatives entries remain whiteouted for {package_name}: "
+                    + ", ".join(str(path) for path in remaining)
+                )
     finally:
         if own:
             overlay.close()
@@ -498,6 +551,7 @@ def restore_files_for_packages(
     dry_run: bool = False,
     file_lists: Optional[Dict[str, List[str]]] = None,
     info_dir: Path = INFO_DIR,
+    alternative_paths: Optional[Dict[str, List[str]]] = None,
 ) -> Tuple[int, List[str]]:
     """Restore metadata, files and alternatives for several removed packages.
 
@@ -524,18 +578,33 @@ def restore_files_for_packages(
                 metadata_path = Path(info_dir) / f"{package_name}.list"
                 has_fallback = file_lists is not None and package_name in file_lists
                 if not dry_run:
-                    metadata_state = overlay.upper_state(str(metadata_path))
-                    if metadata_state.state in (UpperState.WHITEOUT, UpperState.UPPER):
+                    hidden_metadata = []
+                    for suffix in METADATA_SUFFIXES:
+                        path = Path(info_dir) / f"{package_name}{suffix}"
+                        metadata_state = overlay.upper_state(str(path))
+                        if metadata_state.state in (
+                            UpperState.WHITEOUT,
+                            UpperState.UPPER,
+                        ):
+                            hidden_metadata.append(str(path))
+                    if hidden_metadata:
                         raise RuntimeError(
                             "opkg metadata still does not expose the image copy for "
-                            f"{package_name}: {metadata_path}"
+                            f"{package_name}: {', '.join(hidden_metadata)}"
                         )
                     if not metadata_path.exists() and not has_fallback:
                         raise RuntimeError(
                             f"image package list unavailable for {package_name}: "
                             f"{metadata_path}"
                         )
-                image_files = get_package_files(package_name, info_dir)
+                try:
+                    image_files = get_package_files(
+                        package_name, info_dir, strict=True
+                    )
+                except OSError:
+                    if not has_fallback:
+                        raise
+                    image_files = []
                 file_list = image_files
                 if not file_list and file_lists:
                     file_list = file_lists.get(package_name)
@@ -547,7 +616,15 @@ def restore_files_for_packages(
                     info_dir=info_dir,
                 )
                 total += restore_package_alternatives(
-                    package_name, info_dir=info_dir, dry_run=dry_run, overlay=overlay
+                    package_name,
+                    info_dir=info_dir,
+                    dry_run=dry_run,
+                    overlay=overlay,
+                    extra_paths=(
+                        alternative_paths.get(package_name)
+                        if alternative_paths
+                        else None
+                    ),
                 )
             except OverlayIoctlUnsupported:
                 raise

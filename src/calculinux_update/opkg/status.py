@@ -87,10 +87,15 @@ def write_status_entries(path: Path, entries: Iterable[StatusEntry]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+            os.fchmod(fh.fileno(), mode)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(temp_name, mode)
         Path(temp_name).replace(path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     except BaseException:
         try:
             os.unlink(temp_name)
